@@ -74,7 +74,7 @@ jobs:
               }
 
           if net_type == "ws":
-              stream["wsSettings"] = {"path": path, "headers": {"Host": authority}}
+              stream["wsSettings"] = {"path": path, "host": authority}
           elif net_type == "grpc":
               stream["grpcSettings"] = {"serviceName": qs.get("serviceName", [""])[0]}
 
@@ -88,7 +88,11 @@ jobs:
                   {
                       "tag": "proxy",
                       "protocol": "vless",
-                      "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "encryption": "none"}]}]},
+                      "settings": {
+                          "address": host,
+                          "port": port,
+                          "users": [{"id": uuid, "encryption": "none"}],
+                      },
                       "streamSettings": stream,
                   }
               ],
