@@ -278,10 +278,7 @@ def handle_turnstile(sb) -> bool:
 
 
 def get_current_ip(proxy_server: str = "") -> str:
-    proxies = None
-    if proxy_server:
-        # requests 对 socks5h 需要 PySocks；若不可用则回退到不传 proxies 或由 curl 测
-        proxies = {"http": proxy_server, "https": proxy_server}
+    proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
     try:
         response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
         response.raise_for_status()
@@ -351,10 +348,9 @@ def resolve_proxy() -> tuple[bool, str]:
         or os.environ.get("HTTP_PROXY", "").strip()
     )
     if env_flag == "true":
-        return True, proxy_server or "http://127.0.0.1:10809"
+        return True, proxy_server or "socks5://127.0.0.1:1080"
     if env_flag == "false":
         return False, ""
-    # 未显式指定 IS_PROXY 时，若环境变量里有代理则自动启用
     return (bool(proxy_server), proxy_server)
 
 
@@ -386,16 +382,17 @@ def main():
             print(f"🌐 访问 {BASE_URL}/login")
             sb.open(f"{BASE_URL}/login")
             sb.wait_for_ready_state_complete()
-            sb.sleep(3)
+            sb.wait_for_element_visible('button[type="submit"]', timeout=20)
             sb.click('button[type="submit"]')
-            sb.sleep(12)
 
+            print("⏳ 等待邮箱输入框出现...")
+            sb.wait_for_element_visible('input[type="email"]', timeout=25)
             print("📧 填写邮箱...")
             sb.input('input[type="email"]', EMAIL)
             sb.sleep(1)
             print("🔑 填写密码...")
             sb.input('input[type="password"]', PASSWORD)
-            sb.sleep(3)
+            sb.sleep(2)
 
             if wait_turnstile_present(sb):
                 if not handle_turnstile(sb):
@@ -403,6 +400,8 @@ def main():
                     try:
                         sb.cdp.click_captcha()
                         sb.sleep(4)
+                        if turnstile_token(sb):
+                            print("✅ 兜底点击后已获取 token")
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
             else:
@@ -448,16 +447,16 @@ def main():
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
-            'button:contains("Renew free plan")',
             '//button[contains(., "Renew free plan")]',
-            'button:contains("Renew")',
-            '[class*="btn-primary"]',
+            '//button[contains(., "Renew")]',
+            '//a[contains(., "Renew")]',
+            'button:contains("Renew free plan")',
         ]
 
         for selector in possible_selectors:
             try:
                 if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
+                    button_text = sb.get_text(selector).strip()
                     match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
                     if match:
                         countdown_text = match.group(1)
@@ -475,7 +474,7 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(15)
+                sb.sleep(10)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
@@ -500,11 +499,15 @@ def main():
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
                 return
 
-            print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5)
+            print("⏳ 等待弹窗续期按钮可用并点击...")
+            time.sleep(3)
 
             modal_button_clicked = False
-            for modal_sel in ['div[role="dialog"] button.btn-primary', 'div[role="dialog"] button[type="submit"]']:
+            for modal_sel in [
+                'div[role="dialog"] button.btn-primary',
+                'div[role="dialog"] button[type="submit"]',
+                '//div[@role="dialog"]//button[contains(., "Renew")]',
+            ]:
                 try:
                     if sb.is_element_visible(modal_sel):
                         sb.click(modal_sel, timeout=8)
@@ -515,7 +518,15 @@ def main():
                     print(f"续期按钮点击失败 ({modal_sel}): {e}")
 
             if not modal_button_clicked:
-                print("⚠️ 未能点击弹窗内的续期按钮")
+                print("❌ 未能点击弹窗内的续期按钮，脚本退出")
+                send_telegram_message(
+                    format_notification(
+                        "❌ 续期失败",
+                        error="未找到或无法点击弹窗续期按钮",
+                        expiry_date=current_expiry or "（未获取到）",
+                    )
+                )
+                return
 
             sb.sleep(5)
             sb.refresh()
@@ -528,7 +539,7 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
