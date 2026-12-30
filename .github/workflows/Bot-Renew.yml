@@ -134,7 +134,7 @@ jobs:
                       {
                           "listen": "127.0.0.1",
                           "port": 1080,
-                          "protocol": "socks",
+                          "protocol": "http",
                           "settings": {"udp": True},
                       }
                   ],
@@ -167,7 +167,7 @@ jobs:
           fi
 
           echo "✅ Xray started on 127.0.0.1:1080 (PID: $XRAY_PID)"
-          curl --socks5 127.0.0.1:1080 -sI --max-time 10 https://www.google.com | head -n 5 || true
+          curl --http 127.0.0.1:1080 -sI --max-time 10 https://www.google.com | head -n 5 || true
 
       - name: 🚀 运行续期脚本
         env:
