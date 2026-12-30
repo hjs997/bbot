@@ -1,73 +1,166 @@
 name: Auto Renew Bot-hosting
 
 on:
-  #schedule:
-    #- cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
   workflow_dispatch:
+  # schedule:
+  #   - cron: '30 22 * * *'
 
 jobs:
   Renew-bot:
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: write
 
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout repo
+        uses: actions/checkout@v6
 
-      - name: ⚙ 设置 Python
+      - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装 Python 依赖
-        shell: pwsh
+      - name: Install dependencies
         run: |
-          pip install seleniumbase requests pyautogui
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget unzip curl python3-pip
+          pip install seleniumbase requests
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (sing-box)
+      - name: Setup Xray proxy
         continue-on-error: true
-        shell: pwsh
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
+          set -e
+          if [ -z "$NODE_LINK" ]; then
+            echo "[WARN] 未配置 NODE_LINK，跳过 Xray"
+            exit 0
+          fi
 
-      - name: 🚀 运行续期脚本
+          XRAY_VER=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -r '.tag_name')
+          wget -q "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-64.zip" -O xray.zip
+          unzip -oq xray.zip -d xray_bin
+          chmod +x xray_bin/xray
+
+          cat <<'EOF' > gen_xray.py
+          import json, os, urllib.parse
+
+          link = os.environ["NODE_LINK"].strip()
+          parsed = urllib.parse.urlparse(link)
+          qs = urllib.parse.parse_qs(parsed.query)
+
+          uuid = parsed.username
+          host = parsed.hostname
+          port = parsed.port or 443
+          security = qs.get("security", ["tls"])[0]
+          net_type = qs.get("type", ["ws"])[0]
+          sni = qs.get("sni", [host])[0]
+          fp = qs.get("fp", ["chrome"])[0]
+          path = urllib.parse.unquote(qs.get("path", ["/"])[0])
+          authority = qs.get("host", [sni])[0]
+
+          stream = {"network": net_type, "security": security}
+          if security == "tls":
+              stream["tlsSettings"] = {"serverName": sni, "fingerprint": fp, "allowInsecure": False}
+          elif security == "reality":
+              stream["realitySettings"] = {
+                  "serverName": sni,
+                  "fingerprint": fp,
+                  "publicKey": qs.get("pbk", [""])[0],
+                  "shortId": qs.get("sid", [""])[0],
+                  "spiderX": urllib.parse.unquote(qs.get("spx", ["/"])[0]),
+              }
+
+          if net_type == "ws":
+              stream["wsSettings"] = {"path": path, "headers": {"Host": authority}}
+          elif net_type == "grpc":
+              stream["grpcSettings"] = {"serviceName": qs.get("serviceName", [""])[0]}
+
+          config = {
+              "log": {"loglevel": "warning"},
+              "inbounds": [
+                  {"tag": "socks-in", "port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": True}},
+                  {"tag": "http-in", "port": 10809, "listen": "127.0.0.1", "protocol": "http"},
+              ],
+              "outbounds": [
+                  {
+                      "tag": "proxy",
+                      "protocol": "vless",
+                      "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "encryption": "none"}]}]},
+                      "streamSettings": stream,
+                  }
+              ],
+          }
+
+          with open("xray_config.json", "w", encoding="utf-8") as f:
+              json.dump(config, f, ensure_ascii=False, indent=2)
+          print("[INFO] Xray 配置已生成:", host, port, net_type, security)
+          EOF
+
+          python3 gen_xray.py
+          nohup ./xray_bin/xray run -c xray_config.json > xray.log 2>&1 &
+          sleep 2
+
+          ok=0
+          for i in 1 2 3; do
+            echo "[INFO] 测试代理连接 ($i/3)..."
+            if curl -fsS --max-time 10 -x http://127.0.0.1:10809 https://www.google.com/generate_204 >/dev/null; then
+              echo "[INFO] Xray 代理可用"
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ok" -ne 1 ]; then
+            echo "[ERROR] Xray 代理连接失败"
+            cat xray.log || true
+            exit 1
+          fi
+
+      - name: Run renew script
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          PYTHONUTF8: "1"
-          PYTHONIOENCODING: "utf-8"
+          IS_PROXY: "true"
+          PROXY_SERVER: "http://127.0.0.1:10809"
+          HTTP_PROXY: "http://127.0.0.1:10809"
+          HTTPS_PROXY: "http://127.0.0.1:10809"
         run: |
-          python app.py
+          xvfb-run --auto-servernum python3 app.py
 
-      # - name: 📤 上传 Turnstile 调试截图
-      #   if: always()
-      #   uses: actions/upload-artifact@v6
-      #   with:
-      #     name: turnstile-debug
-      #     path: |
-      #       turnstile_debug.png
-      #       turnstile_after.png
-      #       turnstile_failed.png
-      #       ad_vignette.png
-      #     if-no-files-found: ignore
-
-      - name: 🧽 清理进程和临时文件
+      - name: Cleanup
         if: always()
-        shell: pwsh
         run: |
-          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
+          pkill -f xray || true
+          pkill -f chromedriver || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          rm -rf xray_bin xray.zip xray_config.json xray.log gen_xray.py
 
-      - name: 🧹 清理旧的工作流运行记录
+      - name: Commit time.txt to repo
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ ! -f time.txt ]; then
+            echo "首次生成时间：$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
+          else
+            echo "$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
+          fi
+          git add time.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "⏱️ 更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
+            git push origin HEAD:main
+          fi
+
+      - name: Cleanup old workflow runs
         if: always()
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -76,7 +169,6 @@ jobs:
           for run_id in $runs; do
             count=$((count + 1))
             if [ $count -gt 1 ]; then
-              echo "删除运行记录: $run_id"
-              gh run delete $run_id || true
+              gh run delete "$run_id" || true
             fi
           done
