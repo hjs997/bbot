@@ -2,12 +2,12 @@ name: Auto Renew Bot-hosting
 
 on:
   #schedule:
-    #- cron: '30 22 * * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    #- cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
   workflow_dispatch:
 
 jobs:
   Renew-bot:
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     permissions:
       actions: write
       contents: write
@@ -20,154 +20,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
+      - name: 🛠️ 安装 Python 依赖
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
+          pip install seleniumbase requests pyautogui
           seleniumbase install chromedriver
 
-      - name: ⚙ 设置代理 (Xray)
+      - name: ⚙ 设置代理 (sing-box)
+        continue-on-error: true
+        shell: pwsh
         env:
-          XRAY_CONFIG_B64: ${{ secrets.XRAY_CONFIG_B64 }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          if [ -z "$XRAY_CONFIG_B64" ]; then
-            echo "⚠️ 未配置 XRAY_CONFIG_B64，使用直连模式"
-            exit 0
-          fi
-
-          mkdir -p /tmp/xray
-
-          python3 - <<'PY'
-          import base64
-          import json
-          import os
-          import sys
-          from urllib.parse import parse_qs, unquote, urlparse
-
-          raw = os.environ.get("XRAY_CONFIG_B64", "").strip()
-          if not raw:
-              sys.exit(0)
-
-          def try_b64_decode(s: str) -> str:
-              cleaned = "".join(s.split())
-              padded = cleaned + "=" * (-len(cleaned) % 4)
-              try:
-                  return base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
-              except Exception:
-                  return ""
-
-          text = raw
-          if not (text.startswith("{") or text.startswith("vless://")):
-              decoded = try_b64_decode(text)
-              if decoded:
-                  text = decoded
-
-          config = None
-          if text.startswith("{"):
-              config = json.loads(text)
-              print("ℹ️ 检测到 JSON 格式配置")
-          else:
-              vless_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("vless://")]
-              if not vless_lines:
-                  print("❌ 无法识别 XRAY_CONFIG_B64 内容，请填写完整 JSON、vless:// 链接或它们的 Base64")
-                  sys.exit(1)
-
-              link = vless_lines[0]
-              u = urlparse(link)
-              qs = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
-
-              net_type = qs.get("type", "tcp").lower()
-              security = qs.get("security", "none").lower()
-
-              vless_settings = {
-                  "address": u.hostname,
-                  "port": u.port or 443,
-                  "id": unquote(u.username or ""),
-                  "encryption": qs.get("encryption", "none"),
-              }
-              if qs.get("flow"):
-                  vless_settings["flow"] = qs["flow"]
-
-              stream = {"network": net_type, "security": security}
-
-              if security == "tls":
-                  tls_settings = {}
-                  if qs.get("sni") or u.hostname:
-                      tls_settings["serverName"] = qs.get("sni") or u.hostname
-                  if qs.get("fp"):
-                      tls_settings["fingerprint"] = qs["fp"]
-                  if qs.get("alpn"):
-                      tls_settings["alpn"] = [a.strip() for a in unquote(qs["alpn"]).split(",") if a.strip()]
-                  if qs.get("allowInsecure") in ("1", "true"):
-                      tls_settings["allowInsecure"] = True
-                  stream["tlsSettings"] = tls_settings
-              elif security == "reality":
-                  stream["realitySettings"] = {
-                      "serverName": qs.get("sni", ""),
-                      "fingerprint": qs.get("fp", "chrome"),
-                      "publicKey": qs.get("pbk", ""),
-                      "shortId": qs.get("sid", ""),
-                      "spiderX": unquote(qs.get("spx", "")),
-                  }
-
-              if net_type == "ws":
-                  ws_settings = {"path": unquote(qs.get("path", "/"))}
-                  if qs.get("host"):
-                      ws_settings["headers"] = {"Host": unquote(qs["host"])}
-                  stream["wsSettings"] = ws_settings
-              elif net_type == "grpc":
-                  stream["grpcSettings"] = {
-                      "serviceName": unquote(qs.get("serviceName", "")),
-                  }
-              elif net_type in ("xhttp", "splithttp"):
-                  xhttp_settings = {"path": unquote(qs.get("path", "/"))}
-                  if qs.get("host"):
-                      xhttp_settings["host"] = unquote(qs["host"])
-                  if qs.get("mode"):
-                      xhttp_settings["mode"] = qs["mode"]
-                  stream["xhttpSettings"] = xhttp_settings
-
-              config = {
-                  "log": {"loglevel": "warning"},
-                  "inbounds": [
-                      {
-                          "listen": "127.0.0.1",
-                          "port": 1080,
-                          "protocol": "http",
-                          "settings": {"udp": True},
-                      }
-                  ],
-                  "outbounds": [
-                      {
-                          "protocol": "vless",
-                          "settings": vless_settings,
-                          "streamSettings": stream,
-                      }
-                  ],
-              }
-              print(f"ℹ️ 已从 vless:// 链接生成配置 (network={net_type}, security={security}, port={u.port or 443})")
-
-          with open("/tmp/xray/config.json", "w", encoding="utf-8") as f:
-              json.dump(config, f, ensure_ascii=False, indent=2)
-          PY
-
-          curl -sSL -o /tmp/xray/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -q -o /tmp/xray/xray.zip -d /tmp/xray
-          chmod +x /tmp/xray/xray
-
-          nohup /tmp/xray/xray run -c /tmp/xray/config.json > /tmp/xray/xray.log 2>&1 &
-          XRAY_PID=$!
-          sleep 2
-
-          if ! kill -0 "$XRAY_PID" 2>/dev/null; then
-            echo "❌ Xray 启动失败，日志如下："
-            cat /tmp/xray/xray.log
-            exit 1
-          fi
-
-          echo "✅ Xray started on 127.0.0.1:1080 (PID: $XRAY_PID)"
-          curl --http 127.0.0.1:1080 -sI --max-time 10 https://www.google.com | head -n 5 || true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
 
       - name: 🚀 运行续期脚本
         env:
@@ -175,43 +40,34 @@ jobs:
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          python app.py
+
+      # - name: 📤 上传 Turnstile 调试截图
+      #   if: always()
+      #   uses: actions/upload-artifact@v6
+      #   with:
+      #     name: turnstile-debug
+      #     path: |
+      #       turnstile_debug.png
+      #       turnstile_after.png
+      #       turnstile_failed.png
+      #       ad_vignette.png
+      #     if-no-files-found: ignore
 
       - name: 🧽 清理进程和临时文件
         if: always()
+        shell: pwsh
         run: |
-          pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
-
-      # ⏱️ 提交 time.txt 到仓库(用于解决60天无文件变化的限制)
-      - name: Commit time.txt to repo
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          if [ ! -f time.txt ]; then
-            echo "首次生成时间：$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          else
-            echo "$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          fi
-
-          git add time.txt
-
-          if git diff --cached --quiet; then
-            echo "无变化，无需提交"
-          else
-            git commit -m "⏱️ 更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
-            git push origin HEAD:main
-          fi
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
